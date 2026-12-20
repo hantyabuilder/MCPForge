@@ -1,0 +1,6 @@
+{
+  "name": "MCPForge Multi-Agent Server Builder",
+  "description": "Tim 5 Agen AI spesialis untuk merancang arsitektur, skema validasi, kode lengkap, audit keamanan, dan konfigurasi client Model Context Protocol (MCP) Server kustom dari nol.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
