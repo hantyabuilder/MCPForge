@@ -6,13 +6,13 @@ import { fileURLToPath } from 'url';
 import {
   normalizeAgentError,
   runArchitectAgent,
+  runBuilderCommandAgent,
   runEngineerAgent,
   runIntegrationAgent,
   runSchemaAgent,
   runSecurityAgent,
-  streamMcpChat,
 } from './server/agents.ts';
-import type { ChatContextPayload, ChatHistoryItem } from './server/agents.ts';
+import type { BuilderCommandInput } from './server/agents.ts';
 import type {
   ArchitectOutput,
   EngineerOutput,
@@ -130,109 +130,78 @@ app.post('/api/agents/integration', async (req, res) => {
   }
 });
 
-app.post('/api/chat', async (req, res) => {
-  const rawMessages = req.body?.messages;
-  const rawContext = req.body?.context;
-
-  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
-    res.status(400).json({ error: 'Pesan chat tidak boleh kosong.' });
-    return;
-  }
-
-  const messages: ChatHistoryItem[] = rawMessages
-    .filter(
-      (m): m is ChatHistoryItem =>
-        Boolean(m) &&
-        (m.role === 'user' || m.role === 'assistant') &&
-        typeof m.text === 'string' &&
-        m.text.trim().length > 0,
-    )
-    .map((m) => ({ role: m.role, text: m.text.slice(0, 8000) }));
-
-  if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
-    res.status(400).json({ error: 'Format riwayat pesan chat tidak valid.' });
-    return;
-  }
-
-  const ctxObj = (rawContext && typeof rawContext === 'object' ? rawContext : {}) as Record<
-    string,
-    unknown
-  >;
-
-  const context: ChatContextPayload = {
-    serverName: typeof ctxObj.serverName === 'string' ? ctxObj.serverName.slice(0, 80) : '',
-    sdkLanguage: ctxObj.sdkLanguage === 'python' ? 'python' : 'typescript',
-    transport: ctxObj.transport === 'streamable-http' ? 'streamable-http' : 'stdio',
-    apiSpec: typeof ctxObj.apiSpec === 'string' ? ctxObj.apiSpec.slice(0, 8000) : '',
-    completedAgents: Array.isArray(ctxObj.completedAgents)
-      ? ctxObj.completedAgents.filter((a): a is string => typeof a === 'string').slice(0, 5)
-      : [],
-    toolsSummary: Array.isArray(ctxObj.toolsSummary)
-      ? ctxObj.toolsSummary.slice(0, 20)
-      : undefined,
-    resourcesSummary: Array.isArray(ctxObj.resourcesSummary)
-      ? ctxObj.resourcesSummary.filter((r): r is string => typeof r === 'string').slice(0, 20)
-      : undefined,
-    securitySummary:
-      typeof ctxObj.securitySummary === 'string'
-        ? ctxObj.securitySummary.slice(0, 1000)
-        : undefined,
-    overallRiskLevel:
-      typeof ctxObj.overallRiskLevel === 'string'
-        ? ctxObj.overallRiskLevel.slice(0, 30)
-        : undefined,
-    inspectorCommand:
-      typeof ctxObj.inspectorCommand === 'string'
-        ? ctxObj.inspectorCommand.slice(0, 300)
-        : undefined,
-    runCommand:
-      typeof ctxObj.runCommand === 'string' ? ctxObj.runCommand.slice(0, 300) : undefined,
-    activeFile:
-      ctxObj.activeFile &&
-      typeof ctxObj.activeFile === 'object' &&
-      typeof (ctxObj.activeFile as { path?: unknown }).path === 'string' &&
-      typeof (ctxObj.activeFile as { content?: unknown }).content === 'string'
-        ? {
-            path: String((ctxObj.activeFile as { path: string }).path).slice(0, 120),
-            language: String(
-              (ctxObj.activeFile as { language?: string }).language || '',
-            ).slice(0, 30),
-            content: String((ctxObj.activeFile as { content: string }).content).slice(0, 8000),
-          }
-        : null,
-  };
-
-  const controller = new AbortController();
-  req.on('close', () => {
-    controller.abort();
-  });
-
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
+app.post('/api/builder-command', async (req, res) => {
   try {
-    await streamMcpChat({
-      messages,
-      context,
-      signal: controller.signal,
-      onDelta: (text) => {
-        if (!res.writableEnded) {
-          res.write(`data: ${JSON.stringify({ type: 'delta', text })}\n\n`);
-        }
-      },
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    const config = validateConfig(req.body?.config);
+    if (!prompt || prompt.length > 6000) {
+      res.status(400).json({ error: 'Perintah konsol wajib diisi (maks 6000 karakter).' });
+      return;
+    }
+    if (!config) {
+      res.status(400).json({ error: 'Konfigurasi MCP Server saat ini tidak valid.' });
+      return;
+    }
+
+    const rawTarget = req.body?.target;
+    const validTargets = new Set(['auto', 'architect', 'schema', 'engineer', 'security', 'integration']);
+    const target = (
+      typeof rawTarget === 'string' && validTargets.has(rawTarget) ? rawTarget : 'auto'
+    ) as BuilderCommandInput['target'];
+
+    const history = Array.isArray(req.body?.history)
+      ? req.body.history
+          .filter(
+            (h: unknown): h is { prompt: string; reply: string; handledBy: string } =>
+              Boolean(h) &&
+              typeof (h as { prompt?: unknown }).prompt === 'string' &&
+              typeof (h as { reply?: unknown }).reply === 'string',
+          )
+          .slice(-6)
+      : [];
+
+    const currentFiles = Array.isArray(req.body?.currentFiles)
+      ? req.body.currentFiles
+          .filter(
+            (f: unknown): f is { path: string; language: string; description: string; content: string } =>
+              Boolean(f) &&
+              typeof (f as { path?: unknown }).path === 'string' &&
+              typeof (f as { content?: unknown }).content === 'string',
+          )
+          .slice(0, 12)
+          .map((f: { path: string; language: string; description: string; content: string }) => ({
+            path: f.path.slice(0, 160),
+            language: typeof f.language === 'string' ? f.language.slice(0, 30) : '',
+            description: typeof f.description === 'string' ? f.description.slice(0, 300) : '',
+            content: f.content.slice(0, 12000),
+          }))
+      : [];
+
+    const completedAgents = Array.isArray(req.body?.completedAgents)
+      ? req.body.completedAgents.filter((a: unknown): a is string => typeof a === 'string').slice(0, 5)
+      : [];
+
+    const output = await runBuilderCommandAgent({
+      prompt,
+      target,
+      history,
+      config,
+      completedAgents,
+      toolsSummary: Array.isArray(req.body?.toolsSummary) ? req.body.toolsSummary.slice(0, 20) : undefined,
+      resourcesSummary: Array.isArray(req.body?.resourcesSummary)
+        ? req.body.resourcesSummary.filter((r: unknown): r is string => typeof r === 'string').slice(0, 20)
+        : undefined,
+      securitySummary:
+        typeof req.body?.securitySummary === 'string' ? req.body.securitySummary.slice(0, 1000) : undefined,
+      overallRiskLevel:
+        typeof req.body?.overallRiskLevel === 'string' ? req.body.overallRiskLevel.slice(0, 30) : undefined,
+      currentFiles,
     });
-    if (!res.writableEnded) {
-      res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-      res.end();
-    }
+
+    res.json({ output });
   } catch (err) {
-    if (!res.writableEnded) {
-      const { message } = normalizeAgentError(err);
-      res.write(`data: ${JSON.stringify({ type: 'error', error: message })}\n\n`);
-      res.end();
-    }
+    const { status, message } = normalizeAgentError(err);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -243,7 +212,7 @@ async function startServer() {
   if (!isProd) {
     const { createServer } = await import('vite');
     const vite = await createServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

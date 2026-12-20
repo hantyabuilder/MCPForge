@@ -634,96 +634,148 @@ export function normalizeAgentError(err: unknown): { status: number; message: st
   };
 }
 
-export interface ChatHistoryItem {
-  role: 'user' | 'assistant';
-  text: string;
-}
-
-export interface ChatContextPayload {
-  serverName: string;
-  sdkLanguage: McpBuildConfig['sdkLanguage'];
-  transport: McpBuildConfig['transport'];
-  apiSpec: string;
+export interface BuilderCommandInput {
+  prompt: string;
+  target: 'auto' | AgentKey;
+  history: Array<{ prompt: string; reply: string; handledBy: string }>;
+  config: McpBuildConfig;
   completedAgents: string[];
   toolsSummary?: Array<{ name: string; accessLevel: string; description: string }>;
   resourcesSummary?: string[];
   securitySummary?: string;
   overallRiskLevel?: string;
-  inspectorCommand?: string;
-  runCommand?: string;
-  activeFile?: { path: string; language: string; content: string } | null;
+  currentFiles: Array<{ path: string; language: string; description: string; content: string }>;
 }
 
-export async function streamMcpChat(opts: {
-  messages: ChatHistoryItem[];
-  context: ChatContextPayload;
-  onDelta: (text: string) => void;
-  signal?: AbortSignal;
-}): Promise<void> {
-  const ai = getClient();
-  const { context } = opts;
+export interface BuilderCommandResult {
+  handledBy: AgentKey;
+  summaryTitle: string;
+  replyMarkdown: string;
+  filePatches: Array<{ path: string; language: string; description: string; content: string }>;
+  configUpdates?: {
+    serverName?: string;
+    sdkLanguage?: McpBuildConfig['sdkLanguage'];
+    transport?: McpBuildConfig['transport'];
+    appendApiSpec?: string;
+  } | null;
+  shouldRerunPipeline?: boolean;
+}
 
-  const trimmedSpec = (context.apiSpec || '').slice(0, 4000);
-  const trimmedActiveFile = context.activeFile
-    ? `File yang sedang dibuka user (${context.activeFile.path}):\n\`\`\`${context.activeFile.language || ''}\n${context.activeFile.content.slice(0, 6000)}\n\`\`\``
-    : 'Tidak ada file kode yang sedang dipilih.';
-
-  const systemInstruction = `Anda adalah Asisten AI MCPForge — insinyur senior spesialis Model Context Protocol (MCP), TypeScript (@modelcontextprotocol/sdk), Python (FastMCP / mcp), keamanan aplikasi, dan integrasi client (Claude Desktop, Cline, MCP Inspector).
-
-Gunakan Bahasa Indonesia yang jelas, teknis, ringkas, dan langsung dapat dipraktikkan. Jika memberikan kode atau JSON, gunakan fenced code block lengkap dengan bahasa yang sesuai (\`\`\`typescript, \`\`\`python, \`\`\`json, \`\`\`bash). Jangan pernah meminta atau menuliskan API key sungguhan.
-
-Konteks proyek MCP Server pengguna saat ini:
-- Nama Server: ${context.serverName || '(belum diisi)'}
-- Bahasa & SDK: ${sdkLabel(context.sdkLanguage)}
-- Transport: ${transportLabel(context.transport)}
-- Agen yang sudah selesai: ${context.completedAgents.length > 0 ? context.completedAgents.join(', ') : 'Belum ada yang dijalankan'}
-- Run command: ${context.runCommand || '-'}
-- Inspector command: ${context.inspectorCommand || '-'}
-- Status risiko keamanan: ${context.overallRiskLevel || '-'}
-- Ringkasan keamanan: ${context.securitySummary || '-'}
-- Daftar tools: ${context.toolsSummary?.length ? JSON.stringify(context.toolsSummary) : 'Belum dihasilkan'}
-- Daftar resources: ${context.resourcesSummary?.length ? context.resourcesSummary.join(', ') : 'Belum dihasilkan'}
-
-Spesifikasi API / Alat pengguna:
-"""
-${trimmedSpec || '(kosong)'}
-"""
-
-${trimmedActiveFile}`;
-
-  const input = opts.messages.slice(-16).map((m) =>
-    m.role === 'user'
-      ? {
-          type: 'user_input' as const,
-          content: [{ type: 'text' as const, text: m.text }],
-        }
-      : {
-          type: 'model_output' as const,
-          content: [{ type: 'text' as const, text: m.text }],
-        },
-  );
-
-  const stream = await ai.interactions.create({
-    model: MODEL_NAME,
-    system_instruction: systemInstruction,
-    input,
-    generation_config: {
-      thinking_level: 'low',
+const BUILDER_COMMAND_SCHEMA = {
+  type: 'object',
+  properties: {
+    handledBy: {
+      type: 'string',
+      enum: ['architect', 'schema', 'engineer', 'security', 'integration'],
+      description: 'Agen spesialis yang paling tepat menangani perintah ini.',
     },
-    stream: true,
-    store: false,
-  });
+    summaryTitle: {
+      type: 'string',
+      description: 'Judul singkat tindakan/jawaban (maks 10 kata, gaya log engineering).',
+    },
+    replyMarkdown: {
+      type: 'string',
+      description: 'Penjelasan teknis ringkas dalam Bahasa Indonesia (format Markdown).',
+    },
+    filePatches: {
+      type: 'array',
+      description:
+        'Daftar file proyek yang DIBUAT atau DIMODIFIKASI secara lengkap (tanpa placeholder/potongan). Kosongkan [] jika perintah hanya berupa pertanyaan analisis.',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          language: { type: 'string' },
+          description: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['path', 'language', 'description', 'content'],
+      },
+    },
+    configUpdates: {
+      type: 'object',
+      description:
+        'Opsional. Diisi jika user meminta perubahan konfigurasi server (nama, SDK, transport, atau menambah endpoint ke spesifikasi API).',
+      properties: {
+        serverName: { type: 'string' },
+        sdkLanguage: { type: 'string', enum: ['typescript', 'python'] },
+        transport: { type: 'string', enum: ['stdio', 'streamable-http'] },
+        appendApiSpec: { type: 'string' },
+      },
+    },
+    shouldRerunPipeline: {
+      type: 'boolean',
+      description:
+        'True jika perubahan bersifat struktural besar (mis. ganti bahasa SDK atau transport) sehingga user disarankan menjalankan ulang pipeline 5 agen.',
+    },
+  },
+  required: ['handledBy', 'summaryTitle', 'replyMarkdown', 'filePatches'],
+};
 
-  for await (const event of stream) {
-    if (opts.signal?.aborted) break;
-    if (
-      event.event_type === 'step.delta' &&
-      event.delta?.type === 'text' &&
-      event.delta.text
-    ) {
-      opts.onDelta(event.delta.text);
-    }
-  }
+export async function runBuilderCommandAgent(
+  input: BuilderCommandInput,
+): Promise<BuilderCommandResult> {
+  const targetHint =
+    input.target === 'auto'
+      ? 'Pilih otomatis agen spesialis yang paling tepat (architect / schema / engineer / security / integration).'
+      : `Arahkan perintah ini secara eksplisit ke agen: ${input.target}.`;
+
+  const filesDigest =
+    input.currentFiles.length > 0
+      ? input.currentFiles
+          .map(
+            (f) =>
+              `--- FILE: ${f.path} (${f.language}) ---\n${f.content.slice(0, 7500)}`,
+          )
+          .join('\n\n')
+      : '(Belum ada file proyek yang dihasilkan oleh Agen 3/4.)';
+
+  const recentHistory =
+    input.history.length > 0
+      ? input.history
+          .slice(-6)
+          .map((h) => `> Perintah: ${h.prompt}\n  [${h.handledBy}] ${h.reply.slice(0, 400)}`)
+          .join('\n\n')
+      : '(Belum ada riwayat perintah sebelumnya.)';
+
+  return callStructuredAgent<BuilderCommandResult>({
+    thinkingLevel: 'medium',
+    systemInstruction: `Anda adalah Konsol Komando Multi-Agent di dalam MCPForge — bukan chatbot customer service.
+Jawab dengan gaya insinyur sistem MCP yang lugas, langsung ke inti, teknis, dan berorientasi tindakan (tanpa basa-basi CS seperti "Halo, ada yang bisa saya bantu?").
+
+Aturan kerja:
+1. ${targetHint}
+2. Jika pengguna meminta **mengubah kode, menambah tool/resource/prompt, memperketat keamanan, atau mengubah config JSON**, Anda WAJIB mengisi \`filePatches\` dengan ISI FILE LENGKAP (tanpa TODO/placeholder/potongan "...").
+3. Jika pengguna meminta **mengubah konfigurasi builder** (mis. ganti bahasa ke Python/TypeScript, ganti transport ke Streamable HTTP/stdio, ubah nama server, atau menambahkan endpoint baru ke spesifikasi API), isi \`configUpdates\` dan set \`shouldRerunPipeline: true\` bila relevan.
+4. Jika pengguna hanya **bertanya / minta analisis / debugging**, biarkan \`filePatches\` kosong \`[]\` dan jelaskan secara konkret.
+5. Gunakan Bahasa Indonesia teknis yang bersih dan ringkas. Jangan pernah menuliskan API key sungguhan.`,
+    prompt: `Konfigurasi Builder Saat Ini:
+- Nama Server: ${input.config.serverName}
+- Bahasa & SDK: ${sdkLabel(input.config.sdkLanguage)}
+- Transport: ${transportLabel(input.config.transport)}
+- Agen selesai: ${input.completedAgents.length ? input.completedAgents.join(', ') : 'belum ada'}
+- Risiko keamanan: ${input.overallRiskLevel || '-'}
+- Ringkasan keamanan: ${input.securitySummary || '-'}
+- Tools aktif: ${input.toolsSummary?.length ? JSON.stringify(input.toolsSummary) : '(kosong)'}
+- Resources aktif: ${input.resourcesSummary?.length ? input.resourcesSummary.join(', ') : '(kosong)'}
+
+Spesifikasi API:
+"""
+${input.config.apiSpec.slice(0, 4000)}
+"""
+
+File Proyek Saat Ini:
+${filesDigest}
+
+Riwayat Perintah Terakhir:
+${recentHistory}
+
+PERINTAH USER SAAT INI:
+"""
+${input.prompt}
+"""`,
+    schema: BUILDER_COMMAND_SCHEMA,
+  });
 }
 
 export type ValidAgentKey = AgentKey;

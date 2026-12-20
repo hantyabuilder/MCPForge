@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download } from 'lucide-react';
+import { AgentCommandConsole } from './components/AgentCommandConsole';
 import { AgentDetailView } from './components/AgentDetailView';
-import { AiChatDrawer } from './components/AiChatDrawer';
 import { CodeExplorer } from './components/CodeExplorer';
 import { ConfigPanel } from './components/ConfigPanel';
 import { PipelineStepper } from './components/PipelineStepper';
@@ -10,10 +10,12 @@ import type {
   AgentKey,
   AgentRuntimeState,
   ArchitectOutput,
+  BuilderConfigUpdates,
   EngineerOutput,
   IntegrationOutput,
   McpBuildConfig,
   PipelineOutputs,
+  ProjectFile,
   SchemaOutput,
   SecurityOutput,
 } from './types';
@@ -115,9 +117,10 @@ export default function App() {
   const [validationError, setValidationError] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [codeVersion, setCodeVersion] = useState<'hardened' | 'initial'>('hardened');
-  const [chatOpen, setChatOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const consoleSectionRef = useRef<HTMLDivElement | null>(null);
+  const consoleInputRef = useRef<HTMLTextAreaElement | null>(null);
   const codeSectionRef = useRef<HTMLDivElement | null>(null);
   const detailSectionRef = useRef<HTMLDivElement | null>(null);
   const clientConfigHintRef = useRef<HTMLDivElement | null>(null);
@@ -359,6 +362,74 @@ export default function App() {
     codeSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  const mergeFileList = (existing: ProjectFile[], patches: ProjectFile[]): ProjectFile[] => {
+    const map = new Map<string, ProjectFile>();
+    for (const file of existing) {
+      map.set(file.path, file);
+    }
+    for (const patch of patches) {
+      map.set(patch.path, patch);
+    }
+    return Array.from(map.values());
+  };
+
+  const handleApplyFilePatches = (patches: ProjectFile[]) => {
+    if (!patches.length) return;
+    setOutputs((prev) => {
+      if (prev.security?.hardenedFiles?.length) {
+        return {
+          ...prev,
+          security: {
+            ...prev.security,
+            hardenedFiles: mergeFileList(prev.security.hardenedFiles, patches),
+          },
+        };
+      }
+      if (prev.engineer?.files?.length) {
+        return {
+          ...prev,
+          engineer: {
+            ...prev.engineer,
+            files: mergeFileList(prev.engineer.files, patches),
+          },
+        };
+      }
+      return {
+        ...prev,
+        engineer: {
+          summary: 'File proyek awal dibuat melalui Konsol Komando Agen AI.',
+          sdkUsed:
+            config.sdkLanguage === 'typescript'
+              ? '@modelcontextprotocol/sdk'
+              : 'mcp / FastMCP',
+          transportUsed: config.transport,
+          entrypointFile: patches[0].path,
+          runCommand:
+            config.sdkLanguage === 'typescript' ? 'npm install && npm run build && node dist/index.js' : 'python server.py',
+          implementationNotes: ['Dihasilkan dari perintah langsung di Konsol Komando Agen AI.'],
+          files: patches,
+        },
+      };
+    });
+    if (outputs.security?.hardenedFiles?.length) {
+      setCodeVersion('hardened');
+    } else {
+      setCodeVersion('initial');
+    }
+    setSelectedFilePath(patches[0].path);
+  };
+
+  const handleApplyConfigUpdates = (updates: BuilderConfigUpdates) => {
+    setConfig((prev) => ({
+      serverName: updates.serverName?.trim() || prev.serverName,
+      sdkLanguage: updates.sdkLanguage ?? prev.sdkLanguage,
+      transport: updates.transport ?? prev.transport,
+      apiSpec: updates.appendApiSpec?.trim()
+        ? `${prev.apiSpec.trim()}\n\n${updates.appendApiSpec.trim()}`
+        : prev.apiSpec,
+    }));
+  };
+
   const hasAnyOutput = Boolean(
     outputs.architect ||
       outputs.schema ||
@@ -391,6 +462,16 @@ export default function App() {
           <nav className="hidden md:flex items-center gap-6 text-[13px] font-medium text-[#9FB0C4]">
             <button
               type="button"
+              onClick={() => {
+                consoleSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                window.setTimeout(() => consoleInputRef.current?.focus(), 200);
+              }}
+              className="hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
+            >
+              Konsol Agen
+            </button>
+            <button
+              type="button"
               onClick={() => detailSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
               className="hover:text-[#E6EDF3] transition-colors whitespace-nowrap shrink-0"
             >
@@ -409,13 +490,6 @@ export default function App() {
               className="hover:text-[#E6EDF3] transition-colors whitespace-nowrap shrink-0"
             >
               Konfigurasi Client
-            </button>
-            <button
-              type="button"
-              onClick={() => setChatOpen((open) => !open)}
-              className="hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
-            >
-              Chatbox AI
             </button>
           </nav>
 
@@ -482,6 +556,21 @@ export default function App() {
             </div>
           </div>
 
+          <div ref={consoleSectionRef} className="scroll-mt-20">
+            <AgentCommandConsole
+              config={config}
+              outputs={outputs}
+              codeVersion={codeVersion}
+              isPipelineRunning={isRunning}
+              inputRef={consoleInputRef}
+              onApplyFilePatches={handleApplyFilePatches}
+              onApplyConfigUpdates={handleApplyConfigUpdates}
+              onOpenCodeFile={handleOpenCodeFile}
+              onSelectAgentTab={setActiveTab}
+              onRerunPipeline={() => void executePipelineFrom('architect')}
+            />
+          </div>
+
           <div ref={detailSectionRef} className="scroll-mt-20">
             <AgentDetailView
               activeTab={activeTab}
@@ -507,15 +596,6 @@ export default function App() {
           <div ref={clientConfigHintRef} className="h-1" aria-hidden="true" />
         </main>
       </div>
-
-      <AiChatDrawer
-        isOpen={chatOpen}
-        onToggle={setChatOpen}
-        config={config}
-        outputs={outputs}
-        selectedFilePath={selectedFilePath}
-        codeVersion={codeVersion}
-      />
     </div>
   );
 }

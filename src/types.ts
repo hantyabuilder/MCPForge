@@ -197,3 +197,32 @@ export interface ApiSpecPreset {
   transport: TransportType;
   spec: string;
 }
+
+export type BuilderCommandTarget = 'auto' | AgentKey;
+
+export interface BuilderConfigUpdates {
+  serverName?: string;
+  sdkLanguage?: SdkLanguage;
+  transport?: TransportType;
+  appendApiSpec?: string;
+}
+
+export interface BuilderCommandResponse {
+  handledBy: AgentKey;
+  summaryTitle: string;
+  replyMarkdown: string;
+  filePatches: ProjectFile[];
+  configUpdates?: BuilderConfigUpdates | null;
+  shouldRerunPipeline?: boolean;
+}
+
+export interface BuilderCommandTurn {
+  id: string;
+  target: BuilderCommandTarget;
+  prompt: string;
+  response?: BuilderCommandResponse;
+  appliedFiles?: boolean;
+  appliedConfig?: boolean;
+  error?: string;
+  durationMs?: number;
+}
